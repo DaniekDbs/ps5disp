@@ -16,3 +16,7 @@ tests/linux_usb_mux
 ps5_klog*.log
 .impeccable/review/
 .impeccable/mocks/
+direct/test_direct_proto
+direct/*.elf
+direct/tablet/*-aarch64
+direct/android/build/

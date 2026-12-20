@@ -156,9 +156,9 @@ int ps5disp_mux_batch_parse(const uint8_t *buf, size_t len,
 /* Priority packet queue (4 strict lanes, drop-oldest on Lane 2 video cap). */
 #define PS5DISP_TXQ_CAP_CTRL 256u
 #define PS5DISP_TXQ_CAP_RT 256u
-#define PS5DISP_TXQ_CAP_VIDEO 128u
+#define PS5DISP_TXQ_CAP_VIDEO 1024u
 #define PS5DISP_TXQ_CAP_TCP 256u
-#define PS5DISP_TXQ_VIDEO_MAX_BYTES (200u * 1024u)
+#define PS5DISP_TXQ_VIDEO_MAX_BYTES (1536u * 1024u)
 
 struct ps5disp_txq_item {
   struct ps5disp_mux_rec_hdr hdr;

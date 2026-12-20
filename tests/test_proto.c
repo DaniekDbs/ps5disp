@@ -228,7 +228,7 @@ static void test_mux_scheduler(void) {
 
   /* Video backpressure drop-oldest cap test. */
   uint8_t vpkt[1400];
-  for (uint32_t i = 0; i < 200; ++i) {
+  for (uint32_t i = 0; i < PS5DISP_TXQ_CAP_VIDEO + 64u; ++i) {
     memset(vpkt, (int)(i & 0xff), sizeof(vpkt));
     ps5disp_mux_txq_push(&q, MUX_OP_UDP_DATA, MUX_LANE_VIDEO, 47998, 1, i, vpkt,
                          sizeof(vpkt));

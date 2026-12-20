@@ -841,7 +841,7 @@ static void service_local_and_http(struct tm_state *m, int fd0, short ev0,
     nfds += http_cnt;
   }
 
-  int timeout = (!ps5disp_mux_txq_empty(&m->txq) || m->probe_active) ? 1 : 5;
+  int timeout = (!ps5disp_mux_txq_empty(&m->txq) || m->probe_active) ? 0 : 1;
   int pr = poll(fds, (nfds_t)nfds, timeout);
   if (pr < 0) return;
 

@@ -2,9 +2,9 @@
 
 Turn a rooted Android USB-C tablet into a **zero-Wi-Fi, single-cable portable PS5 monitor**: video, audio, and controller input tunneled over the PS5's front USB-C port using a custom Linux FunctionFS + AIO vendor interface (`FF:55:01`) on the tablet and a raw FreeBSD `ugen` async bulk host on the PS5.
 
-> **Status: Rung 1 hardened + Rung 2 bidirectional USB mux + offline operator console built, host-verified, and physically verified on Redmi Pad Pro USB-C.**
-> Every host unit test, byte-exact FunctionFS descriptor validator, 6-scenario guardian crash/signal test, Rung 1 loopback test, and Rung 2 end-to-end mux test passes under ASan/UBSan, and all PS5 ELFs (`prospero-clang`) and Android aarch64 binaries (NDK r27) cross-build with `-Wall -Wextra -Werror`. Physical Redmi Pad Pro (`2405CRPFDG`, `a600000.dwc3`) ↔ Linux `libusb-1.0` USB-C tests pass (`356.37 Mbps` 15 s bulk soak, `200/200` RTT `p50=195 µs`, Rung 2 mux TCP SHA-256 + `50/50` RTT `p50=354 µs`, guardian `SIGINT` restore).
-> **Physical PS5-side gates (5-minute PS5 `ugen` soak, TV-less `Avcap2` check `rc=0x81950009`, physical PS5 hot-unplug, 240 fps optical glass-to-glass latency) have NOT been executed yet** because no PS5 is attached to this build host.
+> **Status: Real PS5 Gates 1, 2 (TV-less 1080p60 HEVC), 3 (Wi-Fi-OFF Moonlight + Artemis live stream), and 4 (UDC unbind/rebind) ALL PASS on PS5 (`192.168.1.10`, FW `11.60`) ↔ Redmi Pad Pro (`2405CRPFDG`).**
+> Gate 1 (5-min `ugen` bulk soak) passes at **`357.72` / `357.71 Mbps`** (`13.41 GB`, `204,692` frames, `0` drops/CRC/errors, `200/200` RTT `p50=345 µs`, `p95=496 µs`, `max=812 µs`, clean gadget restore). Gate 2 (TV-less HDMI unplugged) passes at `1080p60 HEVC` with **no `rc=0x81950009` stall**. Gate 3 streams live over `127.0.0.1` with **Wi-Fi OFF** on both Moonlight `v12.2` (`54–61.6 Mbps H.264`, `1–2 ms` RTT) and **Artemis `v20.2.6`** (`HEVC 1080p60`, `1–2 ms` network RTT / `1 ms` variance, `20.7 ms` PS5 host, `9.83 ms` Snapdragon 7s Gen 2 decode, `0` steady-state recoveries). Gate 4 electrical UDC disconnect/rebind recovered automatically in **`1,249 ms`**.
+> **Path A verdict:** Confirmed winner (`ps5disp` USB-C is only `1–2 ms` / `4%` of pipeline latency). Optional physical follow-ups: 240 fps optical glass-to-glass capture and a physical cable-pull sanity check.
 >
 > **Engineering handoff & full runbook:** See **[HANDOFF.md](HANDOFF.md)** for prerequisites, wire protocols, CLI flags, HTTP/SSE API reference, interactive `sim-usb` demo commands, physical tablet ↔ Linux USB-C test steps, PS5 go/no-go checklist, known real-hardware pitfalls, and emergency gadget recovery.
 
@@ -27,8 +27,8 @@ Turn a rooted Android USB-C tablet into a **zero-Wi-Fi, single-cable portable PS
           front USB-C, USB 2.0 High-Speed (~280–340 Mbps bulk ceiling)
 ```
 
-- **Path A (primary, implemented in Rung 2):** `ProsperoSunshine` runs on the PS5 at `127.0.0.1` (`TCP 47984, 47989, 48010`; `UDP 47998, 47999, 48000, 48002, 48010`). `ps5_usb_mux.elf` and `tablet_usb_mux` multiplex those flows across two bulk endpoints with strict 4-lane priority scheduling and ZLP-avoidance framing. Moonlight on the tablet connects to `127.0.0.1` with Wi-Fi completely OFF.
-- **Path B (future upgrade only if needed):** `Avcap2` Annex-B HEVC + PCM → FunctionFS → native Android `MediaCodec` (`KEY_LOW_LATENCY=1`), only if physical profiling shows Sunshine/Moonlight is the barrier to <20 ms glass-to-glass.
+- **Path A (primary full-featured bridge, Rung 2):** `ProsperoSunshine` runs on the PS5 at `127.0.0.1` (`TCP 47984, 47989, 48010`; `UDP 47998, 47999, 48000, 48002, 48010`). `ps5_usb_mux.elf` and `tablet_usb_mux` multiplex those flows across two bulk endpoints with strict 4-lane priority scheduling and ZLP-avoidance framing. Moonlight/Artemis on the tablet connects to `127.0.0.1` with Wi-Fi completely OFF, including DualSense/gamepad input forwarding.
+- **Path B v4 (zero-Sunshine direct display + integrated kernel `hidraw0` DualSense adapter, `direct/`):** `ps5_direct_disp.elf` runs standby-first (reporting PS5 FW & profiles via `DIRECT_OP_HOST_INFO`) and binds a native virtual DualSense directly onto the chosen PS5 user profile via `libSceMbus` (`bind_rc=0`, zero profile prompt) — either alongside `Avcap2` Annex-B HEVC/H.264 + 48 kHz stereo `float32` PCM (`int16` `AAudio`) OR standalone in **`Pad Adapter`** mode (`DIRECT_CTRL_PAD_ONLY`). Inside `ps5disp_direct_daemon`, `dualsense_hidraw.c` reads raw DualSense BT/USB reports directly from `/dev/hidraw0` (`<0.3 ms` tablet hop, bypassing Android InputDispatcher), locks DualSense gamepad + touchpad `evdev` nodes with `EVIOCGRAB` while active (fixing the touchpad-as-mouse bug and stopping Android from stealing the physical PS button), and writes PS5 rumble, RGB lightbar, and **adaptive triggers (L2/R2)** back over BT Output Report `0x31` (IEEE CRC-32).
 
 ---
 
@@ -86,14 +86,46 @@ Hardware: Redmi Pad Pro (`2405CRPFDG`, Android `16`, kernel `5.10.246`, KernelSU
 | Real-hardware configfs bugs found & fixed | (1) `configfs` `symlink()` requires absolute target `<root>/functions/ffs.ps5disp`; (2) `adbd` reopen race on `USB_STATE=DISCONNECTED` fixed via `350 ms` settle in prepare/restore + `ffs_gadget_rebind_if_empty()`; (3) gated periodic `PING`s on `peer_epoch != 0` so pre-connect queued pings don't skew RTT | **FIXED & VERIFIED** |
 | Guardian physical `SIGINT` restore | Forwarded `SIGINT` to worker, removed `function1`, unmounted FunctionFS, removed `ffs.ps5disp`, rebound `a600000.dwc3`, restarted `vendor.usbgadget-hal-1-2` | **PASS (real USB-C)** |
 
-### Pending physical PS5 hardware gates (no PS5 attached yet)
+### Verified physical PS5 hardware gates (PS5 ↔ Redmi Pad Pro USB-C)
 
-| Gate | Target | Status |
-|---|---|---|
-| Sustained PS5 `ugen` → tablet bulk throughput | >150 Mbps over 5 min | pending PS5 |
-| `Avcap2` TV-less cold boot check (`rc=0x81950009`) | determine if HDMI dummy plug is needed | pending PS5 |
-| Physical PS5 hot-unplug recovery | <2 s automatic recovery | pending PS5 |
-| 240 fps optical glass-to-glass latency | honest median / p95 ms (<20 ms goal) | pending PS5 |
+Tested on jailbroken PS5 (`192.168.1.10`, `ugen2.7`, `HS`) ↔ Redmi Pad Pro (`2405CRPFDG`, `a600000.dwc3`, `iface=1`, `bulk_out=0x02`, `bulk_in=0x82`).
+
+| Gate | Measured result | Target | Status |
+|---|---|---|---|
+| 1. Sustained PS5 `ugen` → tablet bulk soak (`300 s`, `200` RTT) | Bench **`357.72 Mbps`** / Sink **`357.71 Mbps`** (`min 351.63`, `max 359.55`), **`204,692` frames (`13.41 GB`)**, `dropped=0`, `bad_crc=0`, `read_errors=0`, `200/200` RTT (`p50=345 µs`, `p95=496 µs`, `p99=737 µs`, `max=812 µs`), **4 OUT + 2 IN** async slots, gadget restored | >150 Mbps, 0 errors | **PASS (real PS5)** |
+| 2. `Avcap2` TV-less cold boot check (`klog` `:3232`) | HDMI unplugged: `video out mode 0x10 → OpenVideo rc=0 → Start rc=0 → grid=aligned`, **no `rc=0x81950009`** (`1440p`/`4K` returns `rc=0x81950008` without a 1440p/4K sink, so an EDID dummy plug is only needed for native 1440p/4K while TV-less) | TV-less capture | **PASS (1080p60 HEVC; dummy plug only for 1440p/4K)** |
+| 3. Rung 2 live mux + `ProsperoSunshine v0.9.4` + Moonlight `v12.2` / Artemis `v20.2.6` | **4 OUT + 4 IN** slots (2 reserved for `CTRL`/`RT`, `1024 pkts / 1.5 MiB` VIDEO ring); Wi-Fi-OFF `127.0.0.1` streaming verified on Moonlight (`54–61.6 Mbps H.264`, `1–2 ms` RTT) and **Artemis** (`HEVC 1080p60`, `83.8 Mbps` cap, `1–2 ms` net RTT / `1 ms` var, `20.7 ms` host, `9.83 ms` decode, `pads=1`, `0` steady-state recoveries); helper UI at [scripts/ps5_control_ui.py](scripts/ps5_control_ui.py) | live Wi-Fi-OFF stream | **PASS (real PS5)** |
+| 4. Electrical UDC disconnect/rebind recovery | Auto-rebound `a600000.dwc3` & re-handshook in **`1,249 ms`**, `/serverinfo` HTTP `200 OK`, post-recovery `50/50` RTT (`p50=611 µs`, `p95=1,247 µs`), `frame_errors=0`, `usb_errors=0` | <2 s auto-recovery | **PASS (UDC unbind/rebind; cable pull optional)** |
+| 5. Latency breakdown & Path A verdict | Artemis overlay: **`1–2 ms` USB-C (`4%`)**, `20.7 ms` PS5 `Avcap2` host (`65%`), `9.83 ms` Snapdragon 7s Gen 2 decode (`31%`) | Path A baseline | **PASS (Path A)** |
+| 6. Path B (`ps5disp-direct`) live end-to-end A/B (`direct/`) | `HEVC 1920x1080@60` (`80 Mbps` cap, `3.50–4.78 Mbps` on idle PS5 menu) + raw 48 kHz stereo PCM (`AAudio` `burst=192`, `EXCLUSIVE`, `LOW_LATENCY`, `266 cb/s`); 10 s steady state at `120 Hz`: **`59.93 fps`**, **`dec=6.59 ms avg` (`5.91–7.29`) / `8.58 ms p95` (`7.71–10.03`)**, `usb_rtt` median **`1.39 ms`** (`1.00–4.23`, `0.87–1.16` in first run), **`0` steady-state drops** (`10` startup pre-IDR), **`0` USB errors** on both ends | Beat Path A decode & remove Sunshine overhead | **PASS (`-3.24 ms` / `-33%` decode)** |
+
+### Path A vs Path B measured A/B comparison (same PS5 `192.168.1.10` ↔ Redmi Pad Pro `2405CRPFDG`)
+
+| Metric | Path A (`ProsperoSunshine` + `ps5_usb_mux` + Artemis) | Path B (`ps5disp-direct`, zero-Sunshine) | Delta |
+|---|---|---|---|
+| Transport stack | Sunshine + ENet + FEC + RTSP + Opus + 4-lane mux | Raw `"PS5V"` (28 B hdr) + FunctionFS AIO + `127.0.0.1:47950` | Zero middleware |
+| Video codec / res | HEVC `1920x1080@60` (`83.8 Mbps` cap) | HEVC `1920x1080@60` (`80 Mbps` cap; `3.50–4.78 Mbps` idle menu) | Parity |
+| Audio | Opus over UDP `48000` | Raw 48 kHz stereo `float32` PCM → `int16` `AAudio` (`burst=192`, `EXCLUSIVE`, `64 ms` cap) | Zero Opus latency |
+| Measured `dec_avg_ms` | `9.83 ms` | **`6.59 ms`** (`5.91–7.29 ms` over 10 s) | **`-3.24 ms` (`-33%`)** |
+| Measured `dec_p95_ms` | N/A (avg only in overlay) | **`8.58 ms`** (`7.71–10.03 ms` over 10 s) | Below Path A avg |
+| USB / transport RTT | `1–2 ms` (`1 ms` var) | **`1.39 ms`** median (`1.00–4.23 ms`; `0.87–1.16 ms` first run) | Parity / tighter |
+| Steady-state drops / USB errors | `0` recoveries | `0` steady-state drops (`10` startup pre-IDR), `0` USB errors | Parity |
+| Controller forwarding | **Yes** (`pads=1`, tablet-attached gamepad) | **Yes** (`libSceMbus` bound virtual DualSense, `054C:0CE6` batt/touchpad/rumble/lightbar/gyro) | **Feature parity** |
+
+> **Path B v2/v3 live hardware verification (`Ps5DispDirect.apk` `205K`, static `libc++`):**
+> - Auto-detected PS5 FW `11.60` + profiles (`AsherRob20`, `User1`), calibrated invariant **`tsc=1596406.3 ticks/ms`**, reserved 1/4 Bulk OUT slots for RT audio/PONG/pad output, and drained DualSense IN transfers mid-keyframe.
+> - Bluetooth DualSense (`054C:0CE6`, `batt=45%`, `vib=true`, `light=true`, `touch=true`, `gyro=true`) bound silently via `libSceMbus` (`bind_rc=0`, `waits=0`, zero profile prompt: `[onDeviceAdded] Assigned device userId:0x11d0ae05`).
+> - Explicit Qualcomm **`c2.qti.*.decoder.low_latency`** silicon (`70 Mbps` SM7435 hardware ceiling, `vendor.qti-ext-dec-picture-order.enable=1`), decoupled decode-input queue thread (`30 ms` timeout), and **60 Hz `releaseOutputBufferAtTime` PLL (`Smooth Pacing`)**.
+> - **Live v3 measured gameplay (`H.264 70 Mbps` cap, `13–41 Mbps` active 3D scene):** **`c2.qti.avc.decoder.low_latency`**, **`59.5–60.5 fps`**, **`dec=7.62–8.75 ms avg / 9.29–11.88 ms p95`** (`-2.2 ms` vs generic decoder), **`pace_p95=0.14–0.26 ms`** deviation from `16.667 ms`, **`usb_rtt=0.80–1.45 ms`**, **`pad_tx=602 == pad_rx=602` (`pad_err=0`, `usb_errs=0`, `0` steady-state drops)**.
+> - **v4 integrated kernel `hidraw0` DualSense adapter (`Ps5DispDirect.apk` `205K`):** Verified `/dev/hidraw0` (`054C:0CE6` BT), **`EVIOCGRAB` locked on `event11` (gamepad) + `event13` (touchpad)** while streaming / `Pad Adapter` active (eliminating touchpad-as-mouse cursor & PS button hijacking) and cleanly released on exit; `mode=PAD_ONLY` verified **`+61 pkts/s` 1:1 `hid_tx → pad_rx`**, `bind_rc=0`, `pad_err=0`, `usb_errs=0`. Extends `PAD_OUTPUT` to `32 B` carrying exact PS5 adaptive trigger blocks (`L2`/`R2`) to BT Report `0x31`.
+> - **13-minute live v3 gameplay audit (`c2.qti.hevc.decoder.low_latency` @ `70 Mbps`, `N = 751 s`):** **`59.94 fps` mean**, **`dec_avg=7.49 ms p50` (`7.72` mean / `8.96` p95)**, **`dec_p95=10.13 ms p50`**, **`pace_p95=0.30 ms p50`**, **`usb_rtt=1.20 ms p50`**, **`4` mid-stream drops in `~46,600` frames (`99.991%`)**, `0` USB / daemon / pad errors (`30,655` pkts).
+> - Keep `/data/prosperosunshine/control_lan` deleted on untrusted LANs when returning to Path A.
+
+> **Real-PS5 fixes applied in this series:**
+> 1. **FreeBSD `config_index` vs `bConfigurationValue`** (`ps5/ps5_usb.h/.c`): `USB_GET_CONFIG`/`USB_SET_CONFIG` take 0-based `config_index`, not `bConfigurationValue`; fixed and `data_fd` opened after config switch.
+> 2. **Bulk OUT RT/CTRL slot reservation** (`ps5/ps5_usb_mux.c`): 2-batch-per-tick fairness cap + 2 of 4 OUT slots reserved for `CTRL`/`RT` so ENet input/audio never stalls behind 256 KB of queued video in xHCI.
+> 3. **High-bitrate VIDEO ring** (`common/ps5disp_mux.h`): expanded `VIDEO` TXQ from `128 pkts / 200 KiB` to `1024 pkts / 1.5 MiB` to absorb 80–150 Mbps HEVC keyframe bursts.
+> 4. **Control socket helper & live stats UI** (`scripts/ps5_control_ui.py`): zero-dependency LAN web UI for `ProsperoSunshine` TCP `47995` (PIN pairing, Web UI login setter, 1 s `STATUS`/`STREAMS`/`DEVICES` telemetry + 60 s Canvas bitrate/RTT chart).
 
 ---
 

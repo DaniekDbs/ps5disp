@@ -193,6 +193,7 @@ static int try_node(const char *path, struct ps5_usb_dev *found, int verbose) {
 
     memset(found, 0, sizeof(*found));
     snprintf(found->path, sizeof(found->path), "%s", path);
+    found->config_index = (uint8_t)ci;
     found->config_value = cfg;
     found->interface_num = iface;
     found->ep_out_addr = out_addr;
@@ -218,9 +219,9 @@ static int try_node(const char *path, struct ps5_usb_dev *found, int verbose) {
       fprintf(stderr, "ps5-usb: matched %s\n", path);
     }
     fprintf(stderr,
-            "ps5-usb: config=%u iface=%u bulk_out=0x%02x(mps=%u) "
+            "ps5-usb: config_idx=%u(val=%u) iface=%u bulk_out=0x%02x(mps=%u) "
             "bulk_in=0x%02x(mps=%u)\n",
-            (unsigned)cfg, (unsigned)iface, (unsigned)out_addr,
+            (unsigned)ci, (unsigned)cfg, (unsigned)iface, (unsigned)out_addr,
             (unsigned)out_mps, (unsigned)in_addr, (unsigned)in_mps);
     close(fd);
     return 1;
@@ -446,29 +447,37 @@ int ps5_usb_session_open(struct ps5_usb_session *s, const struct ps5_usb_dev *d,
     fprintf(stderr, "ps5-usb: open ctrl %s: %s\n", d->path, strerror(errno));
     return -1;
   }
-  s->data_fd = open(d->path, O_RDWR);
-  if (s->data_fd < 0) {
-    fprintf(stderr, "ps5-usb: open data %s: %s\n", d->path, strerror(errno));
-    close(s->ctrl_fd);
-    s->ctrl_fd = -1;
-    return -1;
-  }
 
+  /* FreeBSD/Orbis USB_GET_CONFIG and USB_SET_CONFIG use 0-based config index,
+   * not bConfigurationValue, and require ctrl_fd to be the sole open fd when
+   * switching configurations. */
   int active_cfg = 0;
   if (ioctl(s->ctrl_fd, USB_GET_CONFIG, &active_cfg) != 0) {
     fprintf(stderr, "ps5-usb: USB_GET_CONFIG: %s\n", strerror(errno));
     ps5_usb_session_close(s);
     return -1;
   }
-  if (active_cfg != (int)d->config_value) {
-    int want = (int)d->config_value;
+  if (active_cfg != (int)d->config_index) {
+    int want = (int)d->config_index;
     if (ioctl(s->ctrl_fd, USB_SET_CONFIG, &want) != 0) {
       fprintf(stderr, "ps5-usb: USB_SET_CONFIG(%d): %s\n", want,
               strerror(errno));
       ps5_usb_session_close(s);
       return -1;
     }
-    fprintf(stderr, "ps5-usb: set configuration %d\n", want);
+    fprintf(stderr, "ps5-usb: set configuration index %d (val=%u)\n", want,
+            (unsigned)d->config_value);
+  } else {
+    fprintf(stderr, "ps5-usb: configuration index %d already active\n",
+            active_cfg);
+  }
+
+  s->data_fd = open(d->path, O_RDWR);
+  if (s->data_fd < 0) {
+    fprintf(stderr, "ps5-usb: open data %s: %s\n", d->path, strerror(errno));
+    close(s->ctrl_fd);
+    s->ctrl_fd = -1;
+    return -1;
   }
 
   /* Detach kernel driver if active and claim interface (non-fatal if Orbis rejects). */

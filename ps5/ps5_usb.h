@@ -8,6 +8,7 @@
 
 struct ps5_usb_dev {
   char path[256];
+  uint8_t config_index;
   uint8_t config_value;
   uint8_t interface_num;
   uint8_t ep_out_addr; /* e.g. 0x01 (direction bit 0) */

@@ -17,6 +17,10 @@
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
+#if !defined(PS5DISP_HOST_SIM)
+#include <ifaddrs.h>
+#include <net/if.h>
+#endif
 
 #define LOG(fmt, ...) fprintf(stderr, "ps5-usb-mux: " fmt "\n", ##__VA_ARGS__)
 
@@ -29,6 +33,7 @@
 #define PEER_TIMEOUT_NS 3000000000ull
 #define STATS_INTERVAL_NS 500000000ull
 #define UDP_IDLE_NS 60000000000ull
+#define PS5_MUX_PIDFILE "/data/ps5disp_mux.pid"
 
 struct options {
   const char *target_host;
@@ -473,7 +478,7 @@ static void service_sockets_poll(struct mux_state *m, int usb_fd,
     nfds++;
   }
 
-  int timeout = ps5disp_mux_txq_empty(&m->txq) ? 5 : 1;
+  int timeout = ps5disp_mux_txq_empty(&m->txq) ? 1 : 0;
   int pr = poll(fds, nfds, timeout);
   if (pr <= 0) return;
 
@@ -530,7 +535,7 @@ static void service_sockets_poll(struct mux_state *m, int usb_fd,
       struct udp_flow *u = &m->udp[map_idx[k]];
       if (!u->used) continue;
       uint8_t lane = ps5disp_mux_udp_lane(u->svc_port);
-      for (int burst = 0; burst < 32; ++burst) {
+      for (int burst = 0; burst < 64; ++burst) {
         ssize_t n = recv(u->fd, io_buf, sizeof(io_buf), 0);
         if (n <= 0) break;
         u->last_active_ns = now;
@@ -635,6 +640,79 @@ static void run_sim_mux(struct mux_state *m) {
 #endif
 
 #if !defined(PS5DISP_HOST_SIM)
+static void ps5_pidfile_takeover(void) {
+  pid_t me = getpid();
+  FILE *rf = fopen(PS5_MUX_PIDFILE, "r");
+  if (rf) {
+    long old_l = 0;
+    if (fscanf(rf, "%ld", &old_l) == 1 && old_l > 1 && (pid_t)old_l != me) {
+      pid_t old_pid = (pid_t)old_l;
+      if (kill(old_pid, 0) == 0) {
+        LOG("replacing previous ps5_usb_mux pid=%ld", old_l);
+        kill(old_pid, SIGTERM);
+        int alive = 1;
+        for (int i = 0; i < 30; ++i) {
+          usleep(50 * 1000);
+          if (kill(old_pid, 0) != 0) {
+            alive = 0;
+            break;
+          }
+        }
+        if (alive) {
+          LOG("previous pid=%ld ignored SIGTERM; sending SIGKILL", old_l);
+          kill(old_pid, SIGKILL);
+          usleep(100 * 1000);
+        }
+      }
+    }
+    fclose(rf);
+  }
+  FILE *wf = fopen(PS5_MUX_PIDFILE, "w");
+  if (wf) {
+    fprintf(wf, "%ld\n", (long)me);
+    fclose(wf);
+  } else {
+    LOG("warn: could not write %s: %s", PS5_MUX_PIDFILE, strerror(errno));
+  }
+}
+
+static void ps5_pidfile_release(void) {
+  pid_t me = getpid();
+  FILE *rf = fopen(PS5_MUX_PIDFILE, "r");
+  if (!rf) return;
+  long cur = 0;
+  int ours = (fscanf(rf, "%ld", &cur) == 1 && (pid_t)cur == me);
+  fclose(rf);
+  if (ours) unlink(PS5_MUX_PIDFILE);
+}
+
+static int is_rfc1918_ipv4(uint32_t host_order) {
+  if ((host_order & 0xff000000u) == 0x0a000000u) return 1; /* 10.0.0.0/8 */
+  if ((host_order & 0xfff00000u) == 0xac100000u) return 1; /* 172.16.0.0/12 */
+  if ((host_order & 0xffff0000u) == 0xc0a80000u) return 1; /* 192.168.0.0/16 */
+  return 0;
+}
+
+static int detect_ps5_lan_ipv4(char *out, size_t cap) {
+  struct ifaddrs *ifas = NULL;
+  if (getifaddrs(&ifas) != 0 || !ifas) return -1;
+  int found = -1;
+  for (struct ifaddrs *ifa = ifas; ifa; ifa = ifa->ifa_next) {
+    if (!ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_INET) continue;
+    if (!(ifa->ifa_flags & IFF_UP) || (ifa->ifa_flags & IFF_LOOPBACK)) continue;
+    const struct sockaddr_in *sin =
+        (const struct sockaddr_in *)ifa->ifa_addr;
+    uint32_t ip_h = ntohl(sin->sin_addr.s_addr);
+    if (!is_rfc1918_ipv4(ip_h)) continue;
+    if (inet_ntop(AF_INET, &sin->sin_addr, out, (socklen_t)cap)) {
+      found = 0;
+      break;
+    }
+  }
+  freeifaddrs(ifas);
+  return found;
+}
+
 static void run_ps5_mux(struct mux_state *m) {
   while (!g_stop) {
     struct ps5_usb_dev dev;
@@ -710,9 +788,22 @@ static void run_ps5_mux(struct mux_state *m) {
       }
       if (detached) break;
 
-      /* Submit priority-packed TX batches onto free Bulk OUT slots. */
-      for (int i = 0; i < sess.n_out && !ps5disp_mux_txq_empty(&m->txq); ++i) {
+      /* Submit priority-packed TX batches onto free Bulk OUT slots.
+       * Cap to 2 batches per tick for fairness, and reserve 2 of 4 OUT slots
+       * for CTRL/RT traffic so ENet input/audio never waits behind 256 KB
+       * (~5.7 ms at HS bulk rate) of video queued inside xHCI. */
+      int in_flight_out = 0;
+      for (int i = 0; i < sess.n_out; ++i) {
+        if (sess.slots[i].in_flight) in_flight_out++;
+      }
+      int submitted = 0;
+      for (int i = 0;
+           i < sess.n_out && submitted < 2 && !ps5disp_mux_txq_empty(&m->txq);
+           ++i) {
         if (sess.slots[i].in_flight) continue;
+        int have_hp = (m->txq.lanes[MUX_LANE_CTRL].count > 0 ||
+                       m->txq.lanes[MUX_LANE_RT].count > 0);
+        if (!have_hp && sess.n_out >= 4 && in_flight_out >= 2) break;
         size_t wlen = ps5disp_mux_txq_pack_batch(&m->txq, sess.slots[i].buf,
                                                  PS5DISP_MUX_XFER_SIZE);
         if (!wlen) break;
@@ -722,6 +813,8 @@ static void run_ps5_mux(struct mux_state *m) {
           detached = 1;
           break;
         }
+        in_flight_out++;
+        submitted++;
         m->tx_bytes += (uint64_t)wlen;
       }
       if (detached) break;
@@ -758,10 +851,12 @@ int main(int argc, char **argv) {
   struct options opt;
   memset(&opt, 0, sizeof(opt));
   opt.target_host = "127.0.0.1";
+  int explicit_target = 0;
 
   for (int i = 1; i < argc; ++i) {
     if (!strcmp(argv[i], "--target-host") && i + 1 < argc) {
       opt.target_host = argv[++i];
+      explicit_target = 1;
     } else if (!strcmp(argv[i], "--port-offset") && i + 1 < argc) {
       opt.port_offset = (int)strtol(argv[++i], NULL, 10);
     } else if (!strcmp(argv[i], "--dev") && i + 1 < argc) {
@@ -787,6 +882,15 @@ int main(int argc, char **argv) {
   struct mux_state m;
   memset(&m, 0, sizeof(m));
   m.opt = &opt;
+#if !defined(PS5DISP_HOST_SIM)
+  char lan_ip[INET_ADDRSTRLEN];
+  if (!explicit_target && detect_ps5_lan_ipv4(lan_ip, sizeof(lan_ip)) == 0) {
+    opt.target_host = lan_ip;
+    LOG("target_host=%s (PS5 local LAN IP -> kernel loopback, disables "
+        "Sunshine internet pacing)",
+        opt.target_host);
+  }
+#endif
   if (inet_pton(AF_INET, opt.target_host, &m.target_addr) != 1) {
     LOG("invalid --target-host %s", opt.target_host);
     return 2;
@@ -806,7 +910,9 @@ int main(int argc, char **argv) {
   }
   run_sim_mux(&m);
 #else
+  ps5_pidfile_takeover();
   run_ps5_mux(&m);
+  ps5_pidfile_release();
 #endif
 
   close_all_flows(&m);
